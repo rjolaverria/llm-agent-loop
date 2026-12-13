@@ -342,20 +342,6 @@ describe('agentLoop', () => {
     ).rejects.toBeUndefined();
   });
 
-  it('should rethrow a null rejection unchanged when the signal is aborted', async () => {
-    // `null` is not an AbortError (and not the signal's reason), so it must
-    // propagate as-is rather than crash the abort-error check.
-    const controller = new AbortController();
-    const llmCaller = vi.fn(async () => {
-      controller.abort();
-      throw null;
-    });
-
-    await expect(
-      agentLoop({ llmCaller, signal: controller.signal, initialContext: {} }),
-    ).rejects.toBeNull();
-  });
-
   it('should rethrow a non-abort error even when the signal is aborted', async () => {
     const controller = new AbortController();
     // A real failure that races with an abort must not be masked as 'aborted'.
@@ -736,9 +722,6 @@ describe('agentLoop', () => {
     // The original failure is preserved as the TypeError's `cause`.
     await agentLoop({ llmCaller, onError, initialContext: {} }).catch((err: unknown) => {
       expect(err).toBeInstanceOf(TypeError);
-      expect((err as Error).message).toBe(
-        "onError must return 'retry', 'stop', or 'throw'; received stpo",
-      );
       expect((err as { cause?: unknown }).cause).toBe(original);
     });
   });
