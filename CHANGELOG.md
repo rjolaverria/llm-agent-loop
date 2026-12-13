@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An abort observed after a model response no longer lets new work start. `updateContext` (where callers typically dispatch tool calls) is skipped when the signal aborts during `llmCaller`, `stopCondition` or `onStep`, or while an `agentLoopStream` consumer holds the yielded step. The loop resolves `reason: 'aborted'`. Previously `updateContext` still ran for that response, and on the last allowed iteration the loop reported `'max_loops'` instead of `'aborted'`.
+- An abort that lands while the final iteration's `updateContext` is running now resolves `'aborted'` instead of `'max_loops'`.
+- Documented cancellation precedence: a satisfied `stopCondition` outranks an abort in the same iteration, and an abort outranks `'max_loops'`.
+
 ## [2.0.0] - 2026-07-13
 
 ### Added

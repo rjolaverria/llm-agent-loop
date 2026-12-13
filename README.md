@@ -81,7 +81,7 @@ Runs the agent loop.
 - `updateContext?`: `(response: TResponse, context: TContext) => TContext | Promise<TContext>` - Optional function to update context.
 - `onStep?`: `(step: AgentLoopStep<TResponse, TContext>) => void | Promise<void>` - Optional per-iteration callback for observability (logging, tracing, progress, token accounting). Called after each LLM response and stop-condition check, before `updateContext` runs. If it returns a promise, the loop awaits it.
 - `onError?`: `(error: unknown, info: AgentLoopErrorInfo<TContext>) => 'retry' | 'stop' | 'throw' | Promise<...>` - Optional handler for errors thrown by `llmCaller`. Decide per-error whether to `'retry'` the call, `'stop'` the loop (resolving with `reason: 'error'`), or `'throw'` (re-raise). Only `llmCaller` failures are routed here; errors from `stopCondition`/`updateContext`/`onStep` and aborts always take precedence. See [Error handling](#error-handling-with-onerror).
-- `signal?`: `AbortSignal` - Optional signal to cancel the loop. Checked at the start of each iteration; if aborted, the loop resolves with `reason: 'aborted'` (it does not throw). An in-flight `llmCaller` is not interrupted — forward the signal into your `llmCaller` (e.g. to `fetch`) to abort the call itself.
+- `signal?`: `AbortSignal` - Optional signal to cancel the loop. Once the loop sees the abort it starts no new work — no further `llmCaller` calls and no `updateContext` for a response that arrived after the abort — and resolves with `reason: 'aborted'` (it does not throw). Work that is already running is not interrupted — forward the signal into your `llmCaller` (e.g. to `fetch`) and your tool calls to abort them too. See [Cancellation](#cancellation-with-abortsignal).
 - `collectHistory?`: `boolean` (default: false) - When true, the result includes a `history` array of every response in order. Opt-in to avoid retaining every response for long-running loops.
 - `initialContext`: `TContext` - Initial state.
 
@@ -90,7 +90,7 @@ Each `onStep` receives an `AgentLoopStep`:
 - `iteration`: `number` - 1-based index of the current iteration.
 - `response`: `TResponse` - The response from `llmCaller` this iteration.
 - `context`: `TContext` - The context that produced this response (before `updateContext` runs). This is the live reference, not a snapshot — if your `updateContext` mutates in place, copy it inside `onStep` for a stable snapshot.
-- `willStop`: `boolean` - Whether the loop will stop after this iteration (stop condition met, `maxLoops` reached, or the `signal` was aborted).
+- `willStop`: `boolean` - Whether the loop will stop after this iteration (stop condition met, `maxLoops` reached, or the `signal` was aborted). An abort during `onStep` is reflected before the step is yielded; an abort after the step is yielded can't change it, but the loop still stops before `updateContext`.
 
 ```typescript
 const result = await agentLoop<string, MyContext>({
@@ -105,7 +105,7 @@ const result = await agentLoop<string, MyContext>({
 
 - `finalContext`: `TContext` - The context after the loop finishes. See the note below about the final response.
 - `lastResponse`: `TResponse | undefined` - The last response from the LLM.
-- `reason`: `'stop_condition' | 'max_loops' | 'aborted' | 'error'` - Why the loop stopped (`'aborted'` only with a `signal`; `'error'` only with an `onError` that returned `'stop'`).
+- `reason`: `'stop_condition' | 'max_loops' | 'aborted' | 'error'` - Why the loop stopped (`'aborted'` only with a `signal`; `'error'` only with an `onError` that returned `'stop'`). If a stop condition and an abort land in the same iteration, `'stop_condition'` wins; `'aborted'` wins over `'max_loops'`.
 - `iterations`: `number` - Number of iterations performed.
 - `durationMs`: `number` - Total wall-clock time of the loop, in milliseconds.
 - `history?`: `TResponse[]` - Every response in order, including the one that stopped the loop. Present only when `collectHistory: true`; the property is omitted otherwise (so `result.history` is `undefined`). Unlike `finalContext`, `history` always includes the terminal response, so it's the complete transcript for a `'stop_condition'` stop without the manual append `finalContext` needs.
@@ -166,7 +166,23 @@ if (result.reason === 'aborted') {
 }
 ```
 
-The signal is checked at the start of each iteration, so an already-running `llmCaller` still finishes. To cancel the in-flight request too, forward `signal` into your provider call (most SDKs and `fetch` accept one).
+Once the loop sees the abort, it starts no new work. It checks the signal:
+
+- **before each iteration** (and before each `onError` retry), so `llmCaller` is never called after an abort;
+- **after a response, before `updateContext`**. If the abort lands during `llmCaller`, `stopCondition` or `onStep`, or while a streaming consumer holds the yielded step, `updateContext` does not run. Any tool calls you dispatch from it are skipped too. This also applies on the last allowed iteration;
+- **before resolving `'max_loops'`**.
+
+Precedence when outcomes land in the same iteration:
+
+| Same iteration                                         | `reason`                                |
+| ------------------------------------------------------ | --------------------------------------- |
+| `stopCondition` returned `true` and signal aborted     | `'stop_condition'`                      |
+| Last allowed iteration (`maxLoops`) and signal aborted | `'aborted'`                             |
+| `llmCaller` rejected because of the abort              | `'aborted'` (never handed to `onError`) |
+
+When the abort is observed after a response arrived, that response is still in `lastResponse` (and `history`), but it is not folded into `finalContext`, because `updateContext` never ran for it.
+
+Work that is already running is not interrupted. `llmCaller`, `stopCondition`, `onStep` and `updateContext` must cooperate to cancel. To cancel the in-flight request too, forward `signal` into your provider call (most SDKs and `fetch` accept one) and into any tools you run from `updateContext`.
 
 ### `agentLoopStream(options)`
 
@@ -180,7 +196,7 @@ for await (const step of agentLoopStream<string, MyContext>({/* ...same options.
 }
 ```
 
-A step is yielded once per iteration that produces a response (after `onStep`, before `updateContext`). For a `'stop_condition'` stop — or a `'max_loops'` stop that ran at least one iteration — the terminal step is yielded before the result is returned. Other outcomes may return **without** a step for the terminating iteration: an already-aborted signal yields nothing, an `onError` that returns `'stop'` produced no response that iteration, and `maxLoops <= 0` returns `'max_loops'` without running at all. `for await` consumes the steps but discards the generator's **return value** (the `AgentLoopResult`). To capture the final result too, iterate manually:
+A step is yielded once per iteration that produces a response (after `onStep`, before `updateContext`). For a `'stop_condition'` stop — or a `'max_loops'` stop that ran at least one iteration — the terminal step is yielded before the result is returned. Other outcomes may return **without** a step for the terminating iteration: an already-aborted signal yields nothing, an `onError` that returns `'stop'` produced no response that iteration, and `maxLoops <= 0` returns `'max_loops'` without running at all. If the signal aborts while you hold a yielded step, the next `next()` returns `'aborted'` without running `updateContext`. `for await` consumes the steps but discards the generator's **return value** (the `AgentLoopResult`). To capture the final result too, iterate manually:
 
 ```typescript
 const stream = agentLoopStream<string, MyContext>({/* ... */});

@@ -25,7 +25,9 @@ export interface AgentLoopStep<TResponse, TContext> {
   /**
    * Whether the loop will stop after this iteration — because the stop
    * condition was met, `maxLoops` has been reached, or the `AbortSignal`
-   * has been aborted.
+   * has been aborted. An abort during `onStep` is reflected before the step
+   * is yielded; an abort that lands after the step was yielded can't update it,
+   * but the loop still stops before `updateContext`.
    */
   willStop: boolean;
 }
@@ -154,11 +156,28 @@ export interface AgentLoopOptions<TResponse, TContext> {
   /**
    * Optional `AbortSignal` used to cancel the loop (typed structurally as
    * {@link AgentLoopAbortSignal} so the published types stay DOM-free).
-   * The signal is checked at the start of each iteration; if it is already
-   * aborted the loop stops and resolves with `reason: 'aborted'` (it does not
-   * throw). An in-flight `llmCaller` is not interrupted — forward this signal
-   * into your `llmCaller` (e.g. to `fetch`) if you also need to abort the call
-   * itself.
+   * Once the loop observes the signal as aborted it starts no new work and
+   * resolves with `reason: 'aborted'` (it does not throw). The signal is
+   * checked:
+   *
+   * - before each iteration (and before each `onError` retry), so `llmCaller`
+   *   is never called after an abort;
+   * - after a response, before `updateContext` runs — so an abort that lands
+   *   during `llmCaller`, `stopCondition`, `onStep`, or while a streaming
+   *   consumer holds the yielded step skips `updateContext` (and any tool
+   *   calls you dispatch from it), including on the last allowed iteration;
+   * - before resolving `'max_loops'`.
+   *
+   * Precedence: a `stopCondition` that returned `true` outranks an abort
+   * (the loop was already finished, so `updateContext` would not have run
+   * anyway); an abort outranks `'max_loops'`. A response that arrived before
+   * the abort was observed is still reported in `lastResponse` (and
+   * `history`), but is not folded into `finalContext`.
+   *
+   * Work that is already running is not interrupted: `llmCaller`,
+   * `stopCondition`, `onStep`, and `updateContext` must cooperate to cancel.
+   * Forward this signal into them (e.g. to `fetch` or your tool calls) if you
+   * need to abort in-flight work too.
    */
   signal?: AgentLoopAbortSignal;
 
@@ -178,10 +197,11 @@ export interface AgentLoopOptions<TResponse, TContext> {
 
 /**
  * The reason the loop stopped.
- * - `'stop_condition'`: the stop condition returned `true`.
+ * - `'stop_condition'`: the stop condition returned `true`. Outranks an abort
+ *   observed in the same iteration.
  * - `'max_loops'`: the maximum number of iterations was reached.
  * - `'aborted'`: the provided `AbortSignal` was aborted. Only possible when a
- *   `signal` is passed.
+ *   `signal` is passed. Outranks `'max_loops'`.
  * - `'error'`: `llmCaller` threw and `onError` returned `'stop'`. Only possible
  *   when an `onError` handler is passed.
  */
@@ -335,10 +355,12 @@ export async function agentLoop<TResponse, TContext>(
  * A step is yielded once per iteration that produces a response (after
  * `onStep`, before `updateContext`). For a `'stop_condition'` stop — or a
  * `'max_loops'` stop that ran at least one iteration — the terminal step is
- * yielded before the result is returned. Other outcomes may return **without**
- * yielding a step for the terminating iteration: an already-aborted signal (or
- * an abort between iterations) yields nothing, an `onError` that returns
- * `'stop'` produced no response that iteration, and `maxLoops <= 0` returns
+ * yielded before the result is returned. If the signal aborts after a response
+ * (including while you hold a yielded step), the next `next()` call returns
+ * `'aborted'` without running `updateContext`. Other outcomes may return
+ * **without** yielding a step for the terminating iteration: an already-aborted
+ * signal (or an abort between iterations) yields nothing, an `onError` that
+ * returns `'stop'` produced no response that iteration, and `maxLoops <= 0` returns
  * `'max_loops'` without running at all — so don't rely on a final yielded step
  * in those cases. `reason` includes `'aborted'`/`'error'` when a `signal`/`onError` is
  * used; unlike {@link agentLoop} there is no narrowing overload, so consumers
@@ -392,13 +414,10 @@ export async function* agentLoopStream<TResponse, TContext>(
   const abortedResult = (): AgentLoopResult<TResponse, TContext, AgentLoopReason> =>
     settle('aborted');
 
-  // Handle an already-aborted signal even when the loop body never runs
-  // (e.g. maxLoops <= 0).
-  if (signal?.aborted) {
-    return abortedResult();
-  }
-
   while (iterations < maxLoops) {
+    // Don't start an iteration (and so never call llmCaller) once the signal
+    // is aborted. This also covers an already-aborted signal before the first
+    // iteration, which then reports `iterations: 0`.
     if (signal?.aborted) {
       return abortedResult();
     }
@@ -521,13 +540,33 @@ export async function* agentLoopStream<TResponse, TContext>(
     // completion and ignores the yielded value.
     yield step;
 
+    // A satisfied stop condition outranks an abort: the loop is finished and
+    // there is no further work for the abort to prevent.
     if (shouldStop) {
       return settle('stop_condition');
+    }
+
+    // Cancellation boundary between the model response and `updateContext`,
+    // which is where callers typically dispatch tool calls. An abort observed
+    // here (during `llmCaller`, `stopCondition`, `onStep`, or while a streaming
+    // consumer held the yielded step) must not start that new work. This holds
+    // on the last allowed iteration too, so the abort outranks `'max_loops'`.
+    if (signal?.aborted) {
+      return abortedResult();
     }
 
     if (updateContext) {
       currentContext = await updateContext(response, currentContext);
     }
+  }
+
+  // An abort that lands while the final iteration's `updateContext` is running
+  // can't stop that call (it must cooperate with the signal itself), but it
+  // still outranks `'max_loops'` so cancellation is reported consistently
+  // whichever iteration it lands in. This check also reports an already-aborted
+  // signal when the loop body never runs (`maxLoops <= 0`).
+  if (signal?.aborted) {
+    return abortedResult();
   }
 
   return settle('max_loops');

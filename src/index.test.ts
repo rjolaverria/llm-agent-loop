@@ -1,6 +1,26 @@
 import { describe, it, expect, vi } from 'vitest';
 import { agentLoop, agentLoopStream } from './index.js';
 
+type ToolContext = { messages: string[] };
+
+/**
+ * Builds an `updateContext` that "dispatches" a tool for every response, the
+ * way a harness runs tool calls between model turns. `writes` records every
+ * side effect the tool performs, so tests can assert that none happened after
+ * cancellation.
+ */
+function makeToolDispatcher() {
+  const writes: string[] = [];
+  const tool = vi.fn((input: string) => {
+    writes.push(input);
+    return `result:${input}`;
+  });
+  const updateContext = vi.fn((response: string, ctx: ToolContext): ToolContext => {
+    return { messages: [...ctx.messages, response, tool(response)] };
+  });
+  return { writes, tool, updateContext };
+}
+
 describe('agentLoop', () => {
   it('should run until stop condition is met', async () => {
     const llmCaller = vi
@@ -172,8 +192,8 @@ describe('agentLoop', () => {
     const controller = new AbortController();
     const llmCaller = vi.fn().mockResolvedValue('response');
     const stopCondition = vi.fn().mockReturnValue(false);
-    // Abort during the second iteration's onStep; the loop should detect it at
-    // the top of the third iteration.
+    // Abort during the second iteration's onStep; the loop should detect it
+    // before starting any more work (no third llmCaller call).
     const onStep = vi.fn((step) => {
       if (step.iteration === 2) {
         controller.abort();
@@ -816,6 +836,264 @@ describe('agentLoop', () => {
     expect(result.reason).toBe('aborted');
     expect(result.history).toEqual(['response', 'response']);
   });
+
+  describe('cancellation before updateContext', () => {
+    it('should not run updateContext or dispatch tools when onStep aborts', async () => {
+      const controller = new AbortController();
+      const { writes, tool, updateContext } = makeToolDispatcher();
+      const llmCaller = vi.fn().mockResolvedValue('call_tool');
+      const onStep = vi.fn(() => controller.abort());
+
+      const result = await agentLoop({
+        llmCaller,
+        updateContext,
+        onStep,
+        signal: controller.signal,
+        maxLoops: 10,
+        initialContext: { messages: [] },
+      });
+
+      expect(updateContext).not.toHaveBeenCalled();
+      expect(tool).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+      expect(llmCaller).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({
+        reason: 'aborted',
+        iterations: 1,
+        lastResponse: 'call_tool',
+        finalContext: { messages: [] },
+      });
+    });
+
+    it('should honor an abort that lands while an async onStep is awaited', async () => {
+      const controller = new AbortController();
+      const { writes, updateContext } = makeToolDispatcher();
+      const llmCaller = vi.fn().mockResolvedValue('call_tool');
+      const onStep = vi.fn(async () => {
+        await Promise.resolve();
+        controller.abort();
+      });
+
+      const result = await agentLoop({
+        llmCaller,
+        updateContext,
+        onStep,
+        signal: controller.signal,
+        initialContext: { messages: [] },
+      });
+
+      expect(updateContext).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+      expect(result.reason).toBe('aborted');
+      expect(result.iterations).toBe(1);
+    });
+
+    it('should not run updateContext when the abort lands during stopCondition', async () => {
+      const controller = new AbortController();
+      const { writes, updateContext } = makeToolDispatcher();
+      const llmCaller = vi.fn().mockResolvedValue('call_tool');
+      const stopCondition = vi.fn(async () => {
+        controller.abort();
+        return false;
+      });
+
+      const result = await agentLoop({
+        llmCaller,
+        stopCondition,
+        updateContext,
+        signal: controller.signal,
+        initialContext: { messages: [] },
+      });
+
+      expect(updateContext).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+      expect(result.reason).toBe('aborted');
+      expect(result.finalContext).toEqual({ messages: [] });
+    });
+
+    it('should not run updateContext when llmCaller ignores the signal and resolves after an abort', async () => {
+      const controller = new AbortController();
+      const { writes, updateContext } = makeToolDispatcher();
+      // A caller that did not forward the signal: the response still arrives.
+      const llmCaller = vi.fn(async () => {
+        controller.abort();
+        return 'call_tool';
+      });
+      const stopCondition = vi.fn().mockReturnValue(false);
+      const onStep = vi.fn();
+
+      const result = await agentLoop({
+        llmCaller,
+        stopCondition,
+        updateContext,
+        onStep,
+        collectHistory: true,
+        signal: controller.signal,
+        initialContext: { messages: [] },
+      });
+
+      // The response that arrived is still observed and reported...
+      expect(stopCondition).toHaveBeenCalledTimes(1);
+      expect(onStep).toHaveBeenCalledTimes(1);
+      expect(onStep.mock.calls[0][0]).toMatchObject({ response: 'call_tool', willStop: true });
+      expect(result.lastResponse).toBe('call_tool');
+      expect(result.history).toEqual(['call_tool']);
+      // ...but no new work starts from it.
+      expect(updateContext).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+      expect(result.reason).toBe('aborted');
+      expect(result.finalContext).toEqual({ messages: [] });
+    });
+
+    it('should report "aborted", not "max_loops", when onStep aborts on the last allowed iteration', async () => {
+      const controller = new AbortController();
+      const { writes, updateContext } = makeToolDispatcher();
+      const llmCaller = vi.fn().mockResolvedValueOnce('first').mockResolvedValueOnce('second');
+      const onStep = vi.fn((step) => {
+        if (step.iteration === 2) {
+          controller.abort();
+        }
+      });
+
+      const result = await agentLoop({
+        llmCaller,
+        updateContext,
+        onStep,
+        signal: controller.signal,
+        maxLoops: 2,
+        initialContext: { messages: [] },
+      });
+
+      // Only the first iteration's tool ran; the last iteration's was skipped.
+      expect(updateContext).toHaveBeenCalledTimes(1);
+      expect(writes).toEqual(['first']);
+      expect(onStep.mock.calls[1][0].willStop).toBe(true);
+      expect(result).toMatchObject({
+        reason: 'aborted',
+        iterations: 2,
+        lastResponse: 'second',
+        finalContext: { messages: ['first', 'result:first'] },
+      });
+    });
+
+    it('should report "max_loops" on the last allowed iteration when the signal is never aborted', async () => {
+      const controller = new AbortController();
+      const { writes, updateContext } = makeToolDispatcher();
+      const llmCaller = vi.fn().mockResolvedValueOnce('first').mockResolvedValueOnce('second');
+
+      const result = await agentLoop({
+        llmCaller,
+        updateContext,
+        signal: controller.signal,
+        maxLoops: 2,
+        initialContext: { messages: [] },
+      });
+
+      // Unchanged behavior: updateContext still runs on the final iteration.
+      expect(writes).toEqual(['first', 'second']);
+      expect(result.reason).toBe('max_loops');
+      expect(result.iterations).toBe(2);
+    });
+
+    it('should let a satisfied stop condition outrank an abort in the same iteration', async () => {
+      const controller = new AbortController();
+      const { writes, updateContext } = makeToolDispatcher();
+      const llmCaller = vi.fn().mockResolvedValue('done');
+      const stopCondition = vi.fn().mockReturnValue(true);
+      const onStep = vi.fn(() => controller.abort());
+
+      const result = await agentLoop({
+        llmCaller,
+        stopCondition,
+        updateContext,
+        onStep,
+        signal: controller.signal,
+        initialContext: { messages: [] },
+      });
+
+      expect(updateContext).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+      expect(result.reason).toBe('stop_condition');
+      expect(result.lastResponse).toBe('done');
+    });
+
+    it('should report "aborted" when the signal aborts during the final updateContext', async () => {
+      const controller = new AbortController();
+      const writes: string[] = [];
+      const llmCaller = vi.fn().mockResolvedValue('call_tool');
+      // Already-running work: the loop can't interrupt it, so it completes.
+      const updateContext = vi.fn(async (response: string, ctx: ToolContext) => {
+        controller.abort();
+        writes.push(response);
+        return { messages: [...ctx.messages, response] };
+      });
+
+      const result = await agentLoop({
+        llmCaller,
+        updateContext,
+        signal: controller.signal,
+        maxLoops: 1,
+        initialContext: { messages: [] },
+      });
+
+      expect(writes).toEqual(['call_tool']);
+      expect(result).toMatchObject({
+        reason: 'aborted',
+        iterations: 1,
+        finalContext: { messages: ['call_tool'] },
+      });
+    });
+
+    it('should not call llmCaller again when the signal aborts during a non-final updateContext', async () => {
+      const controller = new AbortController();
+      const llmCaller = vi.fn().mockResolvedValue('call_tool');
+      const updateContext = vi.fn(async (response: string, ctx: ToolContext) => {
+        controller.abort();
+        return { messages: [...ctx.messages, response] };
+      });
+
+      const result = await agentLoop({
+        llmCaller,
+        updateContext,
+        signal: controller.signal,
+        maxLoops: 3,
+        initialContext: { messages: [] },
+      });
+
+      expect(llmCaller).toHaveBeenCalledTimes(1);
+      expect(updateContext).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({
+        reason: 'aborted',
+        iterations: 1,
+        finalContext: { messages: ['call_tool'] },
+      });
+    });
+
+    it('should not retry llmCaller when onError returns "retry" after the signal already aborted', async () => {
+      // The signal aborts during llmCaller, but the provider throws a genuine
+      // (non-abort) error, so onError still runs. Its 'retry' must not start
+      // another model call.
+      const controller = new AbortController();
+      const llmCaller = vi.fn(async () => {
+        controller.abort();
+        throw new Error('provider 500');
+      });
+      const onError = vi.fn((): 'retry' => 'retry');
+
+      const result = await agentLoop({
+        llmCaller,
+        onError,
+        signal: controller.signal,
+        initialContext: {},
+      });
+
+      expect(llmCaller).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(result.reason).toBe('aborted');
+      expect(result.iterations).toBe(1);
+      expect(result.lastResponse).toBeUndefined();
+    });
+  });
 });
 
 describe('agentLoopStream', () => {
@@ -971,6 +1249,71 @@ describe('agentLoopStream', () => {
     const second = await stream.next();
     expect(second.done).toBe(true);
     expect(second.value.reason).toBe('aborted');
+  });
+
+  it('should not run updateContext when the consumer aborts while holding a yielded step', async () => {
+    const controller = new AbortController();
+    const { writes, tool, updateContext } = makeToolDispatcher();
+    const llmCaller = vi.fn().mockResolvedValue('call_tool');
+
+    const stream = agentLoopStream({
+      llmCaller,
+      updateContext,
+      signal: controller.signal,
+      maxLoops: 10,
+      initialContext: { messages: [] },
+    });
+
+    const first = await stream.next();
+    expect(first.value).toMatchObject({ iteration: 1, response: 'call_tool', willStop: false });
+    // The consumer cancels while it holds the step (e.g. a UI "Stop" click).
+    controller.abort();
+
+    const second = await stream.next();
+    expect(second.done).toBe(true);
+    expect(second.value).toMatchObject({
+      reason: 'aborted',
+      iterations: 1,
+      lastResponse: 'call_tool',
+      finalContext: { messages: [] },
+    });
+    expect(updateContext).not.toHaveBeenCalled();
+    expect(tool).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+    expect(llmCaller).toHaveBeenCalledTimes(1);
+  });
+
+  it('should return "aborted", not "max_loops", when the consumer aborts on the last yielded step', async () => {
+    const controller = new AbortController();
+    const { writes, updateContext } = makeToolDispatcher();
+    const llmCaller = vi.fn().mockResolvedValueOnce('first').mockResolvedValueOnce('second');
+
+    const stream = agentLoopStream({
+      llmCaller,
+      updateContext,
+      signal: controller.signal,
+      maxLoops: 2,
+      initialContext: { messages: [] },
+    });
+
+    const steps = [];
+    let next = await stream.next();
+    while (!next.done) {
+      steps.push(next.value);
+      if (next.value.iteration === 2) {
+        controller.abort();
+      }
+      next = await stream.next();
+    }
+
+    expect(steps.map((s) => s.willStop)).toEqual([false, true]);
+    expect(writes).toEqual(['first']);
+    expect(next.value).toMatchObject({
+      reason: 'aborted',
+      iterations: 2,
+      lastResponse: 'second',
+      finalContext: { messages: ['first', 'result:first'] },
+    });
   });
 
   it('should not yield any step when the signal is already aborted', async () => {
