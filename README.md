@@ -86,6 +86,7 @@ Runs the agent loop.
 - `onError?`: `(error: unknown, info: AgentLoopErrorInfo<TContext>) => 'retry' | 'stop' | 'throw' | Promise<...>` - Optional handler for errors thrown by `llmCaller`. Decide per-error whether to `'retry'` the call, `'stop'` the loop (resolving with `reason: 'error'`), or `'throw'` (re-raise). Only `llmCaller` failures are routed here; errors from `stopCondition`/`updateContext`/`onStep` and aborts always take precedence. See [Error handling](#error-handling-with-onerror).
 - `signal?`: `AbortSignal` - Optional signal to cancel the loop. Once the loop sees the abort it starts no new work — no further `llmCaller` calls and no `updateContext` for a response that arrived after the abort — and resolves with `reason: 'aborted'` (it does not throw). Work that is already running is not interrupted — forward the signal into your `llmCaller` (e.g. to `fetch`) and your tool calls to abort them too. See [Cancellation](#cancellation-with-abortsignal).
 - `collectHistory?`: `boolean` (default: false) - When true, the result includes a `history` array of every response in order. Opt-in to avoid retaining every response for long-running loops.
+- `onSettled?`: `(result: AgentLoopResult<TResponse, TContext, AgentLoopReason>) => void | Promise<void>` - Optional callback invoked exactly once when the run settles with a result, just before `agentLoop` resolves or `agentLoopStream` returns. Lets a plain `for await` consumer observe how the run ended. Not called if the run rejects or a stream consumer stops iterating early. See [Observing the outcome](#observing-the-outcome-with-onsettled).
 - `initialContext`: `TContext` - Initial state.
 
 Each `onStep` receives an `AgentLoopStep`:
@@ -239,7 +240,7 @@ for await (const step of agentLoopStream<string, MyContext>({/* ...same options.
 }
 ```
 
-A step is yielded once per iteration that produces a response (after `onStep`, before `updateContext`). For a `'stop_condition'` stop — or a `'max_loops'` stop that ran at least one iteration — the terminal step is yielded before the result is returned. Other outcomes may return **without** a step for the terminating iteration: an already-aborted signal yields nothing, an `onError` that returns `'stop'` produced no response that iteration, and `maxLoops <= 0` returns `'max_loops'` without running at all. If the signal aborts while you hold a yielded step, the next `next()` returns `'aborted'` without running `updateContext`. `for await` consumes the steps but discards the generator's **return value** (the `AgentLoopResult`). To capture the final result too, iterate manually:
+A step is yielded once per iteration that produces a response (after `onStep`, before `updateContext`). For a `'stop_condition'` stop — or a `'max_loops'` stop that ran at least one iteration — the terminal step is yielded before the result is returned. Other outcomes may return **without** a step for the terminating iteration: an already-aborted signal yields nothing, an `onError` that returns `'stop'` produced no response that iteration, and `maxLoops <= 0` returns `'max_loops'` without running at all. If the signal aborts while you hold a yielded step, the next `next()` returns `'aborted'` without running `updateContext`. `for await` consumes the steps but discards the generator's **return value** (the `AgentLoopResult`). To observe the outcome from a plain `for await`, pass [`onSettled`](#observing-the-outcome-with-onsettled). To get the final result as a value instead, iterate manually:
 
 ```typescript
 const stream = agentLoopStream<string, MyContext>({/* ... */});
@@ -254,6 +255,28 @@ const result = next.value; // AgentLoopResult — reason, finalContext, duration
 ```
 
 Unlike `agentLoop`, there is no reason-narrowing overload — `result.reason` is the full `AgentLoopReason` union (`'stop_condition' | 'max_loops' | 'aborted' | 'error' | 'max_model_attempts' | 'max_duration'`).
+
+#### Observing the outcome with `onSettled`
+
+`onSettled` is called exactly once with the final `AgentLoopResult` when the run settles. It runs during the stream's final `next()` call, after the last step is yielded, so it finishes before a `for await` loop exits:
+
+```typescript
+for await (const step of agentLoopStream<string, MyContext>({
+  // ...same options...
+  onSettled: (result) => {
+    renderDone(result.reason, result.iterations); // e.g. 'stop_condition', 'aborted', 'max_duration'
+  },
+})) {
+  render(step);
+}
+```
+
+- **Every outcome that produces a result** triggers it: `'stop_condition'`, `'max_loops'`, `'aborted'`, `'error'`, `'max_model_attempts'` and `'max_duration'`. This includes runs that end without yielding any step, such as an already-aborted signal, `maxLoops: 0`, or an `onError` that returns `'stop'` on the first call.
+- **No result, no call:**
+  - **The run rejects** (for example `llmCaller` throws without an `onError`, or a callback throws). The error propagates to your `for await` or `agentLoop` call instead.
+  - **You stop iterating early** (`break`, `return` or `throw` out of the `for await`, or `stream.return()`). This includes breaking out on the step whose `willStop` is `true`: the run only settles on the following `next()` call, so an early exit is never reported as a finished run.
+- **Async callbacks** are awaited before the loop resolves. An error thrown by `onSettled` propagates (rejecting `agentLoop` or the stream's final `next()`).
+- **Same object:** the result passed to `onSettled` is the one `agentLoop` resolves with and `agentLoopStream` returns. `agentLoop` calls it too.
 
 #### Note: the final response is not folded into `finalContext` on stop
 

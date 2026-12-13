@@ -230,6 +230,36 @@ export interface AgentLoopOptions<TResponse, TContext> {
   collectHistory?: boolean;
 
   /**
+   * Optional callback invoked exactly once when the run settles with a result,
+   * just before `agentLoop` resolves or `agentLoopStream` returns. It receives
+   * that same {@link AgentLoopResult} object, so an ordinary `for await`
+   * consumer of `agentLoopStream` (which discards the generator's return value)
+   * can still observe how the run ended.
+   *
+   * It fires for every outcome that produces a result, including runs that end
+   * before any step is yielded (for example an already-aborted signal,
+   * `maxLoops: 0`, or an `onError` that returns `'stop'` on the first call).
+   * For a streaming consumer it runs during the final `next()` call, after the
+   * last step was yielded, so it completes before a `for await` loop exits.
+   *
+   * It is not called when the run doesn't settle with a result:
+   *
+   * - the run rejects (for example `llmCaller` throws without an `onError`, or
+   *   another callback throws): the error propagates to the caller instead;
+   * - a streaming consumer stops iterating before the run settles (`break`,
+   *   `return` or `throw` out of a `for await`, or calling `return()` on the
+   *   iterator). This includes breaking out on the step whose `willStop` is
+   *   `true`: the run only settles on the following `next()` call.
+   *
+   * If it returns a promise, the loop awaits it before resolving. An error
+   * thrown by `onSettled` propagates: `agentLoop` rejects, and so does the
+   * stream's final `next()`.
+   */
+  onSettled?: (
+    result: AgentLoopResult<TResponse, TContext, AgentLoopReason>,
+  ) => void | Promise<void>;
+
+  /**
    * Initial context to start the loop with.
    */
   initialContext: TContext;
@@ -409,7 +439,9 @@ export async function agentLoop<TResponse, TContext>(
  * ```
  *
  * `for await` consumes the yielded steps but discards the generator's return
- * value. To also capture the final result, iterate manually:
+ * value. To observe the outcome from a plain `for await`, pass `onSettled`
+ * (called once with the final result before the loop exits). To get the
+ * final result as a value instead, iterate manually:
  *
  * ```ts
  * const stream = agentLoopStream(options);
@@ -458,6 +490,7 @@ export async function* agentLoopStream<TResponse, TContext>(
     onError,
     signal,
     collectHistory,
+    onSettled,
     initialContext,
   } = options;
 
@@ -471,23 +504,31 @@ export async function* agentLoopStream<TResponse, TContext>(
   // every response by default.
   const history: TResponse[] | undefined = collectHistory ? [] : undefined;
 
-  // Single exit point for the common result shape, so `durationMs` and
-  // `history` are applied consistently at every return site.
-  const settle = (
+  // Single exit point for every result, so `durationMs`, `history` and
+  // `onSettled` are applied consistently at every return site. Only reached
+  // when the run settles: a rejection or an early `return()` on the iterator
+  // never gets here, so `onSettled` can't report an outcome that didn't happen.
+  const settle = async (
     reason: AgentLoopReason,
-  ): AgentLoopResult<TResponse, TContext, AgentLoopReason> => ({
-    finalContext: currentContext,
-    lastResponse,
-    reason,
-    iterations,
-    durationMs: Date.now() - startTime,
-    // Omit `history` entirely when not collecting, so `'history' in result`
-    // reflects whether collection was enabled (an empty array still means
-    // "collected, zero responses").
-    ...(history !== undefined ? { history } : {}),
-  });
+  ): Promise<AgentLoopResult<TResponse, TContext, AgentLoopReason>> => {
+    const result: AgentLoopResult<TResponse, TContext, AgentLoopReason> = {
+      finalContext: currentContext,
+      lastResponse,
+      reason,
+      iterations,
+      durationMs: Date.now() - startTime,
+      // Omit `history` entirely when not collecting, so `'history' in result`
+      // reflects whether collection was enabled (an empty array still means
+      // "collected, zero responses").
+      ...(history !== undefined ? { history } : {}),
+    };
+    if (onSettled) {
+      await onSettled(result);
+    }
+    return result;
+  };
 
-  const abortedResult = (): AgentLoopResult<TResponse, TContext, AgentLoopReason> =>
+  const abortedResult = (): Promise<AgentLoopResult<TResponse, TContext, AgentLoopReason>> =>
     settle('aborted');
 
   // Checked before every `llmCaller` call is started — the first call of an

@@ -1,6 +1,11 @@
 import { afterEach, describe, it, expect, expectTypeOf, vi } from 'vitest';
 import { agentLoop, agentLoopStream } from './index.js';
-import type { AgentLoopErrorInfo, AgentLoopOptions, AgentLoopReason } from './index.js';
+import type {
+  AgentLoopErrorInfo,
+  AgentLoopOptions,
+  AgentLoopReason,
+  AgentLoopResult,
+} from './index.js';
 
 type ToolContext = { messages: string[] };
 
@@ -1845,5 +1850,309 @@ describe('agentLoopStream', () => {
     expect(first.done).toBe(true);
     expect(first.value).toMatchObject({ reason: 'aborted', iterations: 0 });
     expect(llmCaller).not.toHaveBeenCalled();
+  });
+});
+
+describe('onSettled', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  type Result = AgentLoopResult<string, object, AgentLoopReason>;
+
+  /**
+   * Drives `agentLoopStream` with an ordinary `for await` (never reading the
+   * generator's return value) and records steps and settlement in order.
+   */
+  async function runWithForAwait(options: AgentLoopOptions<string, object>) {
+    const events: string[] = [];
+    const settled: Result[] = [];
+    for await (const step of agentLoopStream({
+      ...options,
+      onSettled: (result) => {
+        events.push(`settled:${result.reason}`);
+        settled.push(result);
+      },
+    })) {
+      events.push(`step:${step.iteration}`);
+    }
+    events.push('loop exited');
+    return { events, settled };
+  }
+
+  const outcomes: Array<{
+    name: string;
+    make: () => AgentLoopOptions<string, object>;
+    reason: AgentLoopReason;
+    events: string[];
+  }> = [
+    {
+      name: 'stop condition',
+      make: () => ({
+        llmCaller: vi.fn().mockResolvedValueOnce('a').mockResolvedValueOnce('stop'),
+        stopCondition: (r) => r === 'stop',
+        initialContext: {},
+      }),
+      reason: 'stop_condition',
+      events: ['step:1', 'step:2', 'settled:stop_condition', 'loop exited'],
+    },
+    {
+      name: 'max loops',
+      make: () => ({ llmCaller: async () => 'r', maxLoops: 2, initialContext: {} }),
+      reason: 'max_loops',
+      events: ['step:1', 'step:2', 'settled:max_loops', 'loop exited'],
+    },
+    {
+      name: 'zero steps with maxLoops 0',
+      make: () => ({ llmCaller: async () => 'r', maxLoops: 0, initialContext: {} }),
+      reason: 'max_loops',
+      events: ['settled:max_loops', 'loop exited'],
+    },
+    {
+      name: 'abort before any step',
+      make: () => {
+        const controller = new AbortController();
+        controller.abort();
+        return { llmCaller: async () => 'r', signal: controller.signal, initialContext: {} };
+      },
+      reason: 'aborted',
+      events: ['settled:aborted', 'loop exited'],
+    },
+    {
+      name: 'abort after a step',
+      make: () => {
+        const controller = new AbortController();
+        return {
+          llmCaller: async () => 'r',
+          onStep: () => controller.abort(),
+          signal: controller.signal,
+          initialContext: {},
+        };
+      },
+      reason: 'aborted',
+      events: ['step:1', 'settled:aborted', 'loop exited'],
+    },
+    {
+      name: 'abort that rejects the in-flight call',
+      make: () => {
+        const controller = new AbortController();
+        return {
+          llmCaller: async () => {
+            controller.abort();
+            throw new DOMException('Aborted', 'AbortError');
+          },
+          signal: controller.signal,
+          initialContext: {},
+        };
+      },
+      reason: 'aborted',
+      events: ['settled:aborted', 'loop exited'],
+    },
+    {
+      name: 'handled model failure (onError "stop")',
+      make: () => ({
+        llmCaller: async () => {
+          throw new Error('provider 500');
+        },
+        onError: (): 'stop' => 'stop',
+        initialContext: {},
+      }),
+      reason: 'error',
+      events: ['settled:error', 'loop exited'],
+    },
+    {
+      name: 'model-attempt budget',
+      make: () => ({
+        llmCaller: async () => 'r',
+        maxModelAttempts: 1,
+        maxLoops: 5,
+        initialContext: {},
+      }),
+      reason: 'max_model_attempts',
+      events: ['step:1', 'settled:max_model_attempts', 'loop exited'],
+    },
+    {
+      name: 'model-attempt budget with zero steps',
+      make: () => ({ llmCaller: async () => 'r', maxModelAttempts: 0, initialContext: {} }),
+      reason: 'max_model_attempts',
+      events: ['settled:max_model_attempts', 'loop exited'],
+    },
+    {
+      name: 'time budget',
+      make: () => ({
+        llmCaller: async () => {
+          throw new Error('transient');
+        },
+        onError: (): 'retry' => 'retry',
+        maxDurationMs: 0,
+        initialContext: {},
+      }),
+      reason: 'max_duration',
+      events: ['settled:max_duration', 'loop exited'],
+    },
+  ];
+
+  it.each(outcomes)(
+    'should notify a for-await consumer exactly once on $name',
+    async ({ make, reason, events: expected }) => {
+      const { events, settled } = await runWithForAwait(make());
+
+      expect(settled).toHaveLength(1);
+      expect(settled[0].reason).toBe(reason);
+      // The notification arrives after the last step and before the loop exits.
+      expect(events).toEqual(expected);
+    },
+  );
+
+  it('should pass the same result object the generator returns', async () => {
+    let seen: Result | undefined;
+    const stream = agentLoopStream({
+      llmCaller: async () => 'r',
+      maxLoops: 1,
+      collectHistory: true,
+      onSettled: (result) => {
+        seen = result;
+      },
+      initialContext: {},
+    });
+
+    let next = await stream.next();
+    while (!next.done) {
+      next = await stream.next();
+    }
+
+    expect(seen).toBe(next.value);
+    expect(seen).toMatchObject({ reason: 'max_loops', iterations: 1, history: ['r'] });
+  });
+
+  it('should be called once by agentLoop with the resolved result', async () => {
+    const onSettled = vi.fn();
+
+    const result = await agentLoop({
+      llmCaller: async () => 'stop',
+      stopCondition: () => true,
+      onSettled,
+      initialContext: {},
+    });
+
+    expect(onSettled).toHaveBeenCalledTimes(1);
+    expect(onSettled).toHaveBeenCalledWith(result);
+  });
+
+  it('should await an async onSettled before the loop resolves', async () => {
+    const order: string[] = [];
+
+    await agentLoop({
+      llmCaller: async () => 'r',
+      maxLoops: 1,
+      onSettled: async () => {
+        await Promise.resolve();
+        order.push('onSettled done');
+      },
+      initialContext: {},
+    });
+    order.push('agentLoop resolved');
+
+    expect(order).toEqual(['onSettled done', 'agentLoop resolved']);
+  });
+
+  it('should not be called when a for-await consumer breaks out early', async () => {
+    const onSettled = vi.fn();
+    const llmCaller = vi.fn().mockResolvedValue('r');
+
+    for await (const step of agentLoopStream({
+      llmCaller,
+      maxLoops: 5,
+      onSettled,
+      initialContext: {},
+    })) {
+      if (step.iteration === 2) {
+        break;
+      }
+    }
+
+    expect(llmCaller).toHaveBeenCalledTimes(2);
+    expect(onSettled).not.toHaveBeenCalled();
+  });
+
+  it('should not be called when the consumer breaks on the final (willStop) step', async () => {
+    // The run only settles on the next `next()` call, which never happens.
+    const onSettled = vi.fn();
+
+    for await (const step of agentLoopStream({
+      llmCaller: async () => 'stop',
+      stopCondition: () => true,
+      onSettled,
+      initialContext: {},
+    })) {
+      if (step.willStop) {
+        break;
+      }
+    }
+
+    expect(onSettled).not.toHaveBeenCalled();
+  });
+
+  it('should not be called when the iterator is closed with return()', async () => {
+    const onSettled = vi.fn();
+    const stream = agentLoopStream({
+      llmCaller: async () => 'r',
+      maxLoops: 5,
+      onSettled,
+      initialContext: {},
+    });
+
+    await stream.next();
+    const closed = await stream.return(undefined as never);
+
+    expect(closed.done).toBe(true);
+    expect(onSettled).not.toHaveBeenCalled();
+  });
+
+  it('should not be called when the run rejects', async () => {
+    const onSettled = vi.fn();
+    const failure = new Error('provider 500');
+
+    await expect(
+      agentLoop({
+        llmCaller: async () => {
+          throw failure;
+        },
+        onSettled,
+        initialContext: {},
+      }),
+    ).rejects.toBe(failure);
+
+    expect(onSettled).not.toHaveBeenCalled();
+  });
+
+  it('should propagate an error thrown by onSettled', async () => {
+    const boom = new Error('onSettled failed');
+    const onSettled = vi.fn(() => {
+      throw boom;
+    });
+
+    await expect(
+      agentLoop({ llmCaller: async () => 'r', maxLoops: 1, onSettled, initialContext: {} }),
+    ).rejects.toBe(boom);
+    expect(onSettled).toHaveBeenCalledTimes(1);
+  });
+
+  it('should leave yielded steps unchanged', async () => {
+    const options = {
+      llmCaller: vi.fn().mockResolvedValueOnce('a').mockResolvedValueOnce('stop'),
+      stopCondition: (r: string) => r === 'stop',
+      initialContext: { n: 0 },
+    };
+
+    const steps = [];
+    for await (const step of agentLoopStream({ ...options, onSettled: () => {} })) {
+      steps.push(step);
+    }
+
+    expect(steps).toEqual([
+      { iteration: 1, response: 'a', context: { n: 0 }, willStop: false },
+      { iteration: 2, response: 'stop', context: { n: 0 }, willStop: true },
+    ]);
   });
 });
