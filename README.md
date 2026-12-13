@@ -11,6 +11,7 @@ A lightweight, provider-agnostic agent loop for building LLM agents in TypeScrip
 
 - **Generic**: Works with any LLM provider (OpenAI, Anthropic, Gemini, etc.).
 - **Flexible**: Custom stop conditions, context updates, and max loop limits.
+- **Bounded**: Optional caps on total model calls and run time, so retries can't run away.
 - **Observable**: Per-step `onStep` callback or a streaming `agentLoopStream` async iterator.
 - **Type-Safe**: Written in TypeScript with generic types for response and context.
 - **Zero Dependencies**: Pure logic, no bloat.
@@ -78,6 +79,8 @@ Runs the agent loop.
 - `llmCaller`: `(context: TContext) => Promise<TResponse>` - Function to call the LLM.
 - `stopCondition?`: `(response: TResponse, context: TContext) => boolean | Promise<boolean>` - Optional predicate to stop the loop early. If omitted, the loop never stops early and runs until `maxLoops` (or the `signal` aborts).
 - `maxLoops?`: `number` (default: 10) - Maximum number of iterations.
+- `maxModelAttempts?`: `number` (default: no limit) - Maximum total `llmCaller` calls in the run, counting `onError` retries. Once spent, the loop starts no more calls and resolves with `reason: 'max_model_attempts'`. See [Budgets](#budgets-maxmodelattempts-and-maxdurationms).
+- `maxDurationMs?`: `number` (default: no limit) - Time budget for the run, in milliseconds. Once elapsed, the loop starts no more calls and resolves with `reason: 'max_duration'`. It never interrupts a call that is already running. See [Budgets](#budgets-maxmodelattempts-and-maxdurationms).
 - `updateContext?`: `(response: TResponse, context: TContext) => TContext | Promise<TContext>` - Optional function to update context.
 - `onStep?`: `(step: AgentLoopStep<TResponse, TContext>) => void | Promise<void>` - Optional per-iteration callback for observability (logging, tracing, progress, token accounting). Called after each LLM response and stop-condition check, before `updateContext` runs. If it returns a promise, the loop awaits it.
 - `onError?`: `(error: unknown, info: AgentLoopErrorInfo<TContext>) => 'retry' | 'stop' | 'throw' | Promise<...>` - Optional handler for errors thrown by `llmCaller`. Decide per-error whether to `'retry'` the call, `'stop'` the loop (resolving with `reason: 'error'`), or `'throw'` (re-raise). Only `llmCaller` failures are routed here; errors from `stopCondition`/`updateContext`/`onStep` and aborts always take precedence. See [Error handling](#error-handling-with-onerror).
@@ -105,7 +108,7 @@ const result = await agentLoop<string, MyContext>({
 
 - `finalContext`: `TContext` - The context after the loop finishes. See the note below about the final response.
 - `lastResponse`: `TResponse | undefined` - The last response from the LLM.
-- `reason`: `'stop_condition' | 'max_loops' | 'aborted' | 'error'` - Why the loop stopped (`'aborted'` only with a `signal`; `'error'` only with an `onError` that returned `'stop'`). If a stop condition and an abort land in the same iteration, `'stop_condition'` wins; `'aborted'` wins over `'max_loops'`.
+- `reason`: `'stop_condition' | 'max_loops' | 'aborted' | 'error' | 'max_model_attempts' | 'max_duration'` - Why the loop stopped (`'aborted'` only with a `signal`; `'error'` only with an `onError` that returned `'stop'`; `'max_model_attempts'` and `'max_duration'` only with those budgets). If a stop condition and an abort land in the same iteration, `'stop_condition'` wins; `'aborted'` wins over `'max_loops'` and over the budgets. Calls that pass none of `signal`, `onError` or a budget are typed with just `'stop_condition' | 'max_loops'`.
 - `iterations`: `number` - Number of iterations performed.
 - `durationMs`: `number` - Total wall-clock time of the loop, in milliseconds.
 - `history?`: `TResponse[]` - Every response in order, including the one that stopped the loop. Present only when `collectHistory: true`; the property is omitted otherwise (so `result.history` is `undefined`). Unlike `finalContext`, `history` always includes the terminal response, so it's the complete transcript for a `'stop_condition'` stop without the manual append `finalContext` needs.
@@ -126,7 +129,7 @@ const result = await agentLoop<string, MyContext>({
 
 The handler returns one of:
 
-- `'retry'` — call `llmCaller` again with the same context. Retries stay within the same iteration (they don't consume a `maxLoops` turn) and are **caller-bounded**: use `attempt` from the handler's second argument (`info`, destructured as `{ attempt }` above; 1-based, increments per retry) to stop, or the loop retries forever.
+- `'retry'` — call `llmCaller` again with the same context. Retries stay within the same iteration (they don't consume a `maxLoops` turn) and are **caller-bounded**: use `attempt` from the handler's second argument (`info`, destructured as `{ attempt }` above; 1-based, increments per retry) to stop, or set a [budget](#budgets-maxmodelattempts-and-maxdurationms) as a hard cap. Without either, the loop retries forever.
 - `'stop'` — stop the loop gracefully; the result's `reason` is `'error'`.
 - `'throw'` — re-throw the original error (the default when no `onError` is given).
 
@@ -184,6 +187,46 @@ When the abort is observed after a response arrived, that response is still in `
 
 Work that is already running is not interrupted. `llmCaller`, `stopCondition`, `onStep` and `updateContext` must cooperate to cancel. To cancel the in-flight request too, forward `signal` into your provider call (most SDKs and `fetch` accept one) and into any tools you run from `updateContext`.
 
+#### Budgets: `maxModelAttempts` and `maxDurationMs`
+
+`onError` decides _whether_ to retry. The budgets put a hard cap on _how many_ model calls and _how long_, whatever `onError` returns. Both are opt-in; without them the loop behaves exactly as before.
+
+```typescript
+const result = await agentLoop<string, MyContext>({
+  // ...
+  maxLoops: 10,
+  onError: () => 'retry' as const, // provider-specific retry policy stays with you
+  maxModelAttempts: 20, // at most 20 llmCaller calls in total, retries included
+  maxDurationMs: 60_000, // start no new call after 60 seconds
+});
+
+if (result.reason === 'max_model_attempts' || result.reason === 'max_duration') {
+  console.log('Budget exhausted after', result.iterations, 'iterations');
+}
+```
+
+- **What counts:** `maxModelAttempts` counts every `llmCaller` call in the run: the first call of each iteration and every retry. It spans iterations (unlike `info.attempt`, which restarts each iteration), so it bounds retries independently of `maxLoops`. `maxDurationMs` is measured with `Date.now()` from when the loop starts, the same clock as `durationMs`.
+- **When they're checked:** before each `llmCaller` call is started. When a budget is exhausted, the loop doesn't start the next iteration, or doesn't honor an `onError` `'retry'`, and resolves with `'max_model_attempts'` or `'max_duration'`. `onError` still runs for every failure, and `'stop'` and `'throw'` behave as usual.
+- **The last allowed call** is processed normally: its response goes through `stopCondition`, `onStep` and `updateContext`, so it is in `finalContext` (as with `'max_loops'`).
+- **A value of `0` or less** starts no call. The loop resolves immediately with `iterations: 0`.
+
+**Precedence** before each call: abort first, then `maxDurationMs`, then `maxModelAttempts`. `'stop_condition'` and `'max_loops'` are decided when an iteration finishes, so they win over a budget that ran out during that iteration.
+
+**In-flight work:** `maxDurationMs` is a soft deadline. It never interrupts a call that is already running, so a slow call can finish after the budget, and its response is still processed. To cut off in-flight work as well, also pass a `signal` that fires at the deadline:
+
+```typescript
+const result = await agentLoop<string, MyContext>({
+  // ...
+  maxDurationMs: 60_000,
+  signal: AbortSignal.timeout(60_000), // combine with your own: AbortSignal.any([...])
+});
+```
+
+What happens then depends on whether your code honors the signal:
+
+- **If `llmCaller` honors it** (you forward the signal to `fetch` or your SDK), the in-flight call rejects with the signal's reason and the loop resolves `'aborted'`, without calling `onError`. If the signal fires while `updateContext` is running, your tools stop early only if you forward the signal to them too.
+- **If `llmCaller` ignores it**, the call runs to completion. Its response is still reported (`lastResponse`, `history`, `onStep`), but `updateContext` does not run for it and the loop resolves `'aborted'`. See [Cancellation](#cancellation-with-abortsignal).
+
 ### `agentLoopStream(options)`
 
 The streaming counterpart to `agentLoop`. It takes the **same options** and is an async generator that `yield`s each [`AgentLoopStep`](#options) as it happens — ideal for rendering progress as each iteration completes. `agentLoop` is itself implemented by draining this generator, so the two share identical loop, abort, and error semantics.
@@ -210,7 +253,7 @@ while (!next.done) {
 const result = next.value; // AgentLoopResult — reason, finalContext, durationMs, ...
 ```
 
-Unlike `agentLoop`, there is no reason-narrowing overload — `result.reason` is the full `'stop_condition' | 'max_loops' | 'aborted' | 'error'` union.
+Unlike `agentLoop`, there is no reason-narrowing overload — `result.reason` is the full `AgentLoopReason` union (`'stop_condition' | 'max_loops' | 'aborted' | 'error' | 'max_model_attempts' | 'max_duration'`).
 
 #### Note: the final response is not folded into `finalContext` on stop
 

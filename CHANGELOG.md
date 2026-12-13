@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `maxModelAttempts` option: an opt-in cap on the total number of `llmCaller` calls in a run, counting `onError` retries. Once spent, the loop starts no more calls and resolves `reason: 'max_model_attempts'`.
+- `maxDurationMs` option: an opt-in time budget for a run. Once it has elapsed, the loop starts no more calls and resolves `reason: 'max_duration'`. It never interrupts in-flight work; pair it with `signal: AbortSignal.timeout(ms)` to also cut off the in-flight call.
+- `AgentLoopReason` gains `'max_model_attempts'` and `'max_duration'`. `agentLoop` calls that pass neither budget keep their previous `reason` type. Options pre-typed as `AgentLoopOptions`, and `agentLoopStream`, now return the full union, so exhaustive `switch` statements on those results need the two new cases.
+
 ### Fixed
 
 - An abort observed after a model response no longer lets new work start. `updateContext` (where callers typically dispatch tool calls) is skipped when the signal aborts during `llmCaller`, `stopCondition` or `onStep`, or while an `agentLoopStream` consumer holds the yielded step. The loop resolves `reason: 'aborted'`. Previously `updateContext` still ran for that response, and on the last allowed iteration the loop reported `'max_loops'` instead of `'aborted'`.
