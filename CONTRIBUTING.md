@@ -35,5 +35,6 @@ Before opening a PR, make sure these pass (the PR workflow runs the same checks)
 - `npm run typecheck` — `tsc --noEmit` type check.
 - `npm run build` — emit `dist/`.
 - `npm test` — run the Vitest suite once (`npm run test:watch` for watch mode).
+- `npm run test:mutation` — optional: run [Stryker](https://stryker-mutator.io/) mutation testing over `src/index.ts` to check how well the tests catch changes to the code. Writes an HTML report to `reports/mutation/`. Not run in CI.
 
 Happy prompting!
