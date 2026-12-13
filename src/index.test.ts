@@ -1,5 +1,6 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, expectTypeOf, vi } from 'vitest';
 import { agentLoop, agentLoopStream } from './index.js';
+import type { AgentLoopErrorInfo, AgentLoopOptions, AgentLoopReason } from './index.js';
 
 type ToolContext = { messages: string[] };
 
@@ -1113,6 +1114,479 @@ describe('agentLoop', () => {
   });
 });
 
+describe('agentLoop budgets', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** Replaces `Date.now()` with a manual clock starting at 1000 ms. */
+  function useManualClock() {
+    const clock = { now: 1000 };
+    vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    return clock;
+  }
+
+  describe('defaults (backward compatibility)', () => {
+    it('should keep retries unbounded when no budget is set', async () => {
+      let calls = 0;
+      const llmCaller = vi.fn(async () => {
+        calls++;
+        if (calls <= 25) {
+          throw new Error('transient');
+        }
+        return 'stop';
+      });
+      const onError = vi.fn((): 'retry' => 'retry');
+
+      const result = await agentLoop({
+        llmCaller,
+        stopCondition: (r) => r === 'stop',
+        onError,
+        initialContext: {},
+      });
+
+      expect(llmCaller).toHaveBeenCalledTimes(26);
+      expect(result.reason).toBe('stop_condition');
+      expect(result.iterations).toBe(1);
+    });
+
+    it('should keep running until maxLoops when no budget is set', async () => {
+      const llmCaller = vi.fn().mockResolvedValue('r');
+
+      const result = await agentLoop({ llmCaller, maxLoops: 12, initialContext: {} });
+
+      expect(llmCaller).toHaveBeenCalledTimes(12);
+      expect(result.reason).toBe('max_loops');
+    });
+  });
+
+  describe('maxModelAttempts', () => {
+    it('should stop retrying once the attempt budget is spent', async () => {
+      const llmCaller = vi.fn().mockRejectedValue(new Error('provider 500'));
+      // The handler would retry forever; the budget is the hard cap.
+      const onError = vi.fn((): 'retry' => 'retry');
+
+      const result = await agentLoop({
+        llmCaller,
+        onError,
+        maxModelAttempts: 3,
+        initialContext: { n: 0 },
+      });
+
+      expect(llmCaller).toHaveBeenCalledTimes(3);
+      // onError still sees every failure, including the last one.
+      expect(onError).toHaveBeenCalledTimes(3);
+      expect(result).toMatchObject({
+        reason: 'max_model_attempts',
+        iterations: 1,
+        lastResponse: undefined,
+        finalContext: { n: 0 },
+      });
+    });
+
+    it('should count attempts across iterations, unlike info.attempt', async () => {
+      const llmCaller = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('fail 1'))
+        .mockResolvedValueOnce('a')
+        .mockRejectedValueOnce(new Error('fail 2'))
+        .mockResolvedValue('never');
+      const seen: Array<[number, number]> = [];
+      const onError = (_error: unknown, info: AgentLoopErrorInfo<string[]>): 'retry' => {
+        seen.push([info.iteration, info.attempt]);
+        return 'retry';
+      };
+      const updateContext = vi.fn((r: string, ctx: string[]) => [...ctx, r]);
+
+      const result = await agentLoop({
+        llmCaller,
+        onError,
+        updateContext,
+        maxModelAttempts: 3,
+        maxLoops: 10,
+        initialContext: [] as string[],
+      });
+
+      // Each failure was attempt 1 of its own iteration, yet the run-level
+      // budget of 3 calls is spent after the second failure.
+      expect(seen).toEqual([
+        [1, 1],
+        [2, 1],
+      ]);
+      expect(llmCaller).toHaveBeenCalledTimes(3);
+      expect(result).toMatchObject({
+        reason: 'max_model_attempts',
+        iterations: 2,
+        lastResponse: 'a',
+        finalContext: ['a'],
+      });
+    });
+
+    it('should bound iterations independently of maxLoops and process the last allowed response', async () => {
+      const llmCaller = vi
+        .fn()
+        .mockResolvedValueOnce('r1')
+        .mockResolvedValueOnce('r2')
+        .mockResolvedValueOnce('r3');
+      const stopCondition = vi.fn().mockReturnValue(false);
+      const onStep = vi.fn();
+      const updateContext = vi.fn((r: string, ctx: string[]) => [...ctx, r]);
+
+      const result = await agentLoop({
+        llmCaller,
+        stopCondition,
+        onStep,
+        updateContext,
+        maxModelAttempts: 3,
+        maxLoops: 10,
+        initialContext: [] as string[],
+      });
+
+      expect(llmCaller).toHaveBeenCalledTimes(3);
+      // The third (last allowed) response goes through the whole iteration.
+      expect(stopCondition).toHaveBeenCalledTimes(3);
+      expect(onStep).toHaveBeenCalledTimes(3);
+      expect(onStep.mock.calls[2][0].willStop).toBe(false);
+      expect(result).toMatchObject({
+        reason: 'max_model_attempts',
+        iterations: 3,
+        lastResponse: 'r3',
+        finalContext: ['r1', 'r2', 'r3'],
+      });
+    });
+
+    it('should report "max_loops" when maxLoops is reached on the last allowed attempt', async () => {
+      const llmCaller = vi.fn().mockResolvedValue('r');
+
+      const result = await agentLoop({
+        llmCaller,
+        maxModelAttempts: 3,
+        maxLoops: 3,
+        initialContext: {},
+      });
+
+      expect(llmCaller).toHaveBeenCalledTimes(3);
+      expect(result.reason).toBe('max_loops');
+    });
+
+    it('should allow exactly maxModelAttempts calls', async () => {
+      const llmCaller = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('fail'))
+        .mockResolvedValueOnce('stop');
+
+      const result = await agentLoop({
+        llmCaller,
+        stopCondition: (r) => r === 'stop',
+        onError: (): 'retry' => 'retry',
+        maxModelAttempts: 2,
+        initialContext: {},
+      });
+
+      // The retry that brings the total to the budget is still allowed.
+      expect(llmCaller).toHaveBeenCalledTimes(2);
+      expect(result.reason).toBe('stop_condition');
+    });
+
+    it('should start no call when maxModelAttempts is 0', async () => {
+      const llmCaller = vi.fn().mockResolvedValue('r');
+
+      const result = await agentLoop({ llmCaller, maxModelAttempts: 0, initialContext: {} });
+
+      expect(llmCaller).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ reason: 'max_model_attempts', iterations: 0 });
+    });
+
+    it('should still honor "stop" and "throw" from onError when the budget is spent', async () => {
+      const original = new Error('provider 500');
+      const llmCaller = vi.fn().mockRejectedValue(original);
+
+      const stopped = await agentLoop({
+        llmCaller,
+        onError: (): 'stop' => 'stop',
+        maxModelAttempts: 1,
+        initialContext: {},
+      });
+      expect(stopped.reason).toBe('error');
+
+      await expect(
+        agentLoop({
+          llmCaller,
+          onError: (): 'throw' => 'throw',
+          maxModelAttempts: 1,
+          initialContext: {},
+        }),
+      ).rejects.toBe(original);
+    });
+  });
+
+  describe('maxDurationMs', () => {
+    it('should not start a retry once the time budget has elapsed', async () => {
+      const clock = useManualClock();
+      // Each failing call takes 60 ms.
+      const llmCaller = vi.fn(async () => {
+        clock.now += 60;
+        throw new Error('slow failure');
+      });
+      const onError = vi.fn((): 'retry' => 'retry');
+
+      const result = await agentLoop({
+        llmCaller,
+        onError,
+        maxDurationMs: 100,
+        initialContext: {},
+      });
+
+      // t=0: call 1 (fails at 60). t=60 < 100: retry (fails at 120).
+      // t=120 >= 100: the next retry is not started.
+      expect(llmCaller).toHaveBeenCalledTimes(2);
+      expect(onError).toHaveBeenCalledTimes(2);
+      expect(result).toMatchObject({ reason: 'max_duration', iterations: 1, durationMs: 120 });
+    });
+
+    it('should stop exactly when elapsed time reaches maxDurationMs', async () => {
+      const clock = useManualClock();
+      const llmCaller = vi.fn(async () => {
+        clock.now += 50;
+        return 'r';
+      });
+
+      const result = await agentLoop({
+        llmCaller,
+        maxDurationMs: 100,
+        maxLoops: 10,
+        initialContext: {},
+      });
+
+      // Iteration 2 starts at 50 ms (< 100); iteration 3 would start at
+      // exactly 100 ms, which is no longer within the budget.
+      expect(llmCaller).toHaveBeenCalledTimes(2);
+      expect(result).toMatchObject({ reason: 'max_duration', iterations: 2 });
+    });
+
+    it('should still start a call 1 ms before the budget elapses', async () => {
+      const clock = useManualClock();
+      const llmCaller = vi.fn(async () => {
+        clock.now += 99;
+        return 'r';
+      });
+
+      const result = await agentLoop({
+        llmCaller,
+        maxDurationMs: 100,
+        maxLoops: 10,
+        initialContext: {},
+      });
+
+      // Iteration 2 starts at 99 ms (< 100); iteration 3 at 198 ms does not.
+      expect(llmCaller).toHaveBeenCalledTimes(2);
+      expect(result.reason).toBe('max_duration');
+    });
+
+    it('should let an in-flight call finish and process its response before stopping', async () => {
+      const clock = useManualClock();
+      // A caller that ignores time: the call overruns the budget but completes.
+      const llmCaller = vi.fn(async () => {
+        clock.now += 500;
+        return 'late';
+      });
+      const stopCondition = vi.fn().mockReturnValue(false);
+      const onStep = vi.fn();
+      const updateContext = vi.fn((r: string, ctx: string[]) => [...ctx, r]);
+
+      const result = await agentLoop({
+        llmCaller,
+        stopCondition,
+        onStep,
+        updateContext,
+        maxDurationMs: 100,
+        maxLoops: 10,
+        initialContext: [] as string[],
+      });
+
+      expect(stopCondition).toHaveBeenCalledTimes(1);
+      expect(onStep).toHaveBeenCalledTimes(1);
+      expect(updateContext).toHaveBeenCalledTimes(1);
+      expect(llmCaller).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({
+        reason: 'max_duration',
+        iterations: 1,
+        lastResponse: 'late',
+        finalContext: ['late'],
+      });
+    });
+
+    it('should start no call when maxDurationMs is 0', async () => {
+      useManualClock();
+      const llmCaller = vi.fn().mockResolvedValue('r');
+
+      const result = await agentLoop({ llmCaller, maxDurationMs: 0, initialContext: {} });
+
+      expect(llmCaller).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ reason: 'max_duration', iterations: 0 });
+    });
+
+    it('should report "aborted" when a forwarded timeout signal cuts off the in-flight call', async () => {
+      // Honoring cancellation: the caller pairs the budget with a signal and
+      // forwards it, so the in-flight call rejects with the signal's reason.
+      const controller = new AbortController();
+      const timeout = new DOMException('The operation timed out.', 'TimeoutError');
+      const llmCaller = vi.fn(async () => {
+        controller.abort(timeout);
+        throw timeout;
+      });
+      const updateContext = vi.fn();
+
+      const result = await agentLoop({
+        llmCaller,
+        updateContext,
+        signal: controller.signal,
+        maxDurationMs: 60_000,
+        initialContext: {},
+      });
+
+      expect(result.reason).toBe('aborted');
+      expect(updateContext).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('precedence', () => {
+    it('should report "aborted" over an exhausted budget', async () => {
+      const clock = useManualClock();
+      const controller = new AbortController();
+      const llmCaller = vi.fn(async () => {
+        clock.now += 1000;
+        return 'r';
+      });
+      // Abort after the response; the budgets are exhausted by then too.
+      const onStep = vi.fn(() => controller.abort());
+
+      const result = await agentLoop({
+        llmCaller,
+        onStep,
+        signal: controller.signal,
+        maxDurationMs: 10,
+        maxModelAttempts: 1,
+        initialContext: {},
+      });
+
+      expect(result.reason).toBe('aborted');
+    });
+
+    it('should report "aborted" over an exhausted budget when a retry is requested', async () => {
+      // The signal aborts during llmCaller, but a genuine (non-abort) error
+      // still reaches onError, which asks for a retry.
+      const controller = new AbortController();
+      const llmCaller = vi.fn(async () => {
+        controller.abort();
+        throw new Error('provider 500');
+      });
+
+      const result = await agentLoop({
+        llmCaller,
+        onError: (): 'retry' => 'retry',
+        signal: controller.signal,
+        maxModelAttempts: 1,
+        initialContext: {},
+      });
+
+      expect(llmCaller).toHaveBeenCalledTimes(1);
+      expect(result.reason).toBe('aborted');
+    });
+
+    it('should report "max_duration" over "max_model_attempts" when both are exhausted', async () => {
+      const clock = useManualClock();
+      const llmCaller = vi.fn(async () => {
+        clock.now += 1000;
+        return 'r';
+      });
+
+      const result = await agentLoop({
+        llmCaller,
+        maxDurationMs: 10,
+        maxModelAttempts: 1,
+        maxLoops: 5,
+        initialContext: {},
+      });
+
+      expect(result.reason).toBe('max_duration');
+    });
+
+    it('should report "stop_condition" when the stop condition is met after a budget is exhausted', async () => {
+      const clock = useManualClock();
+      const llmCaller = vi.fn(async () => {
+        clock.now += 1000;
+        return 'done';
+      });
+
+      const result = await agentLoop({
+        llmCaller,
+        stopCondition: () => true,
+        maxDurationMs: 10,
+        maxModelAttempts: 1,
+        initialContext: {},
+      });
+
+      expect(result.reason).toBe('stop_condition');
+    });
+
+    it('should report "max_loops" when the last allowed iteration overruns the time budget', async () => {
+      const clock = useManualClock();
+      const llmCaller = vi.fn(async () => {
+        clock.now += 1000;
+        return 'r';
+      });
+
+      const result = await agentLoop({
+        llmCaller,
+        maxDurationMs: 10,
+        maxLoops: 1,
+        initialContext: {},
+      });
+
+      expect(result.reason).toBe('max_loops');
+    });
+  });
+
+  describe('types', () => {
+    it('should keep the narrow reason union when no signal, onError or budget is passed', () => {
+      const narrow = agentLoop({ llmCaller: async () => 'r', initialContext: {} });
+      expectTypeOf(narrow)
+        .resolves.toHaveProperty('reason')
+        .toEqualTypeOf<'stop_condition' | 'max_loops'>();
+    });
+
+    it('should keep the pre-budget union for signal/onError calls without a budget', () => {
+      const withHandlers = agentLoop({
+        llmCaller: async () => 'r',
+        onError: (): 'stop' => 'stop',
+        signal: new AbortController().signal,
+        initialContext: {},
+      });
+      expectTypeOf(withHandlers)
+        .resolves.toHaveProperty('reason')
+        .toEqualTypeOf<'stop_condition' | 'max_loops' | 'aborted' | 'error'>();
+    });
+
+    it('should widen to the full union when a budget is passed or options are pre-typed', () => {
+      const withBudget = agentLoop({
+        llmCaller: async () => 'r',
+        maxModelAttempts: 3,
+        initialContext: {},
+      });
+      expectTypeOf(withBudget).resolves.toHaveProperty('reason').toEqualTypeOf<AgentLoopReason>();
+
+      const options: AgentLoopOptions<string, object> = {
+        llmCaller: async () => 'r',
+        initialContext: {},
+      };
+      expectTypeOf(agentLoop(options))
+        .resolves.toHaveProperty('reason')
+        .toEqualTypeOf<AgentLoopReason>();
+    });
+  });
+});
+
 describe('agentLoopStream', () => {
   it('should yield one step per iteration with structured data', async () => {
     const llmCaller = vi.fn().mockResolvedValueOnce('response1').mockResolvedValueOnce('stop');
@@ -1331,6 +1805,27 @@ describe('agentLoopStream', () => {
       lastResponse: 'second',
       finalContext: { messages: ['first', 'result:first'] },
     });
+  });
+
+  it('should return "max_model_attempts" without yielding a step for the call it did not start', async () => {
+    const llmCaller = vi.fn().mockResolvedValue('r');
+
+    const stream = agentLoopStream({
+      llmCaller,
+      maxModelAttempts: 2,
+      maxLoops: 10,
+      initialContext: {},
+    });
+
+    const steps = [];
+    let next = await stream.next();
+    while (!next.done) {
+      steps.push(next.value);
+      next = await stream.next();
+    }
+
+    expect(steps.map((s) => s.iteration)).toEqual([1, 2]);
+    expect(next.value).toMatchObject({ reason: 'max_model_attempts', iterations: 2 });
   });
 
   it('should not yield any step when the signal is already aborted', async () => {

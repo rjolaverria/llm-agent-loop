@@ -105,6 +105,43 @@ export interface AgentLoopOptions<TResponse, TContext> {
   maxLoops?: number;
 
   /**
+   * Optional cap on the total number of `llmCaller` calls in the run, counting
+   * every attempt: the first call of each iteration and every `onError`
+   * `'retry'`. Unlike `info.attempt`, which restarts each iteration, this
+   * budget spans the whole run, so it bounds retries independently of
+   * `maxLoops`.
+   *
+   * The budget is checked before each call is started. Once `maxModelAttempts`
+   * calls have been started, the loop starts no more: it resolves with
+   * `reason: 'max_model_attempts'` instead of starting the next iteration, or
+   * instead of honoring an `onError` `'retry'`. Whether to retry is still up to
+   * `onError`; this only enforces a hard cap. The response of the last allowed
+   * call is processed normally (`stopCondition`, `onStep`, `updateContext`).
+   *
+   * Omit it (the default) for no limit. A value of `0` or less starts no call.
+   */
+  maxModelAttempts?: number;
+
+  /**
+   * Optional time budget for the run, in milliseconds, measured with
+   * `Date.now()` from when the loop starts (the same clock as `durationMs`).
+   *
+   * The budget is checked before each `llmCaller` call is started (the first
+   * call of each iteration and every `onError` `'retry'`). Once it has elapsed,
+   * the loop starts no more calls and resolves with `reason: 'max_duration'`.
+   *
+   * This is a soft deadline: it never interrupts work that is already running.
+   * An in-flight `llmCaller` call finishes, and its response is processed
+   * normally (`stopCondition`, `onStep`, `updateContext`) before the loop stops.
+   * To also cut off in-flight work, pass a `signal` such as
+   * `AbortSignal.timeout(ms)` and forward it into `llmCaller` and your tools.
+   * See `signal` for what happens when they honor or ignore it.
+   *
+   * Omit it (the default) for no limit. A value of `0` or less starts no call.
+   */
+  maxDurationMs?: number;
+
+  /**
    * Optional callback to update the context based on the response.
    * If not provided, the context is passed as-is to the next iteration.
    * This is useful if the context is mutable or if you want to append the response to a history.
@@ -134,7 +171,10 @@ export interface AgentLoopOptions<TResponse, TContext> {
    *
    * `'retry'` re-invokes `llmCaller` within the same iteration (it does not
    * consume a `maxLoops` turn). Retries are caller-bounded: use
-   * `info.attempt` to stop retrying, or you can loop forever.
+   * `info.attempt` to stop retrying, or set `maxModelAttempts` and/or
+   * `maxDurationMs` as a hard cap. Without any of these you can loop forever.
+   * When a budget is exhausted, a `'retry'` is not honored and the loop
+   * resolves with `'max_model_attempts'` or `'max_duration'` instead.
    * If it returns a promise, the loop awaits it before acting.
    *
    * Returning anything other than `'retry'`, `'stop'`, or `'throw'` (e.g. from
@@ -204,16 +244,29 @@ export interface AgentLoopOptions<TResponse, TContext> {
  *   `signal` is passed. Outranks `'max_loops'`.
  * - `'error'`: `llmCaller` threw and `onError` returned `'stop'`. Only possible
  *   when an `onError` handler is passed.
+ * - `'max_model_attempts'`: `maxModelAttempts` calls were already started, so
+ *   the next iteration or `onError` retry was not started. Only possible when
+ *   `maxModelAttempts` is passed.
+ * - `'max_duration'`: `maxDurationMs` had elapsed, so the next iteration or
+ *   `onError` retry was not started. Only possible when `maxDurationMs` is
+ *   passed.
+ *
+ * Before each `llmCaller` call the loop checks, in order: abort, then
+ * `maxDurationMs`, then `maxModelAttempts`. `'max_loops'` is reported when the
+ * last allowed iteration finishes, before any budget is checked again.
  */
-export type AgentLoopReason = 'stop_condition' | 'max_loops' | 'aborted' | 'error';
+export type AgentLoopReason =
+  'stop_condition' | 'max_loops' | 'aborted' | 'error' | 'max_model_attempts' | 'max_duration';
 
 /**
  * Result of the agent loop.
  *
- * `TReason` narrows the possible `reason` values. Calls without a `signal` or
- * `onError` resolve with `'stop_condition' | 'max_loops'`; calls with a `signal`
- * may also resolve with `'aborted'`, and calls with an `onError` may also
- * resolve with `'error'`. See the `agentLoop` overloads.
+ * `TReason` narrows the possible `reason` values. Calls without a `signal`,
+ * `onError`, `maxModelAttempts` or `maxDurationMs` resolve with
+ * `'stop_condition' | 'max_loops'`; calls with a `signal` may also resolve with
+ * `'aborted'`, calls with an `onError` may also resolve with `'error'`, and calls
+ * with a budget may also resolve with `'max_model_attempts'` or
+ * `'max_duration'`. See the `agentLoop` overloads.
  */
 export interface AgentLoopResult<
   TResponse,
@@ -292,21 +345,37 @@ function isAbortError(error: unknown): boolean {
  * @param options Configuration options for the loop.
  * @returns A promise that resolves to the result of the loop.
  */
-// When neither `signal` nor `onError` is present in an inline options literal
-// (so both are inferred as `undefined`), the first overload applies and `reason`
-// stays the narrow `'stop_condition' | 'max_loops'` union, keeping existing
-// exhaustive handling compiling. Passing a `signal` and/or an `onError` — or
+// When none of `signal`, `onError`, `maxModelAttempts` or `maxDurationMs` is
+// present in an inline options literal (so all are inferred as `undefined`), the
+// first overload applies and `reason` stays the narrow
+// `'stop_condition' | 'max_loops'` union, keeping existing exhaustive handling
+// compiling. Passing a `signal` and/or an `onError` without a budget matches the
+// second overload, whose `reason` also includes `'aborted'` and `'error'` (the
+// union these calls had before the budgets existed). Passing a budget — or
 // options pre-typed as `AgentLoopOptions` (whose fields are optional) — matches
-// the second overload, whose `reason` also includes `'aborted'` and `'error'`.
+// the third overload, whose `reason` is the full `AgentLoopReason` union.
 //
-// The wide overload's union is a safe superset: `'aborted'` only actually
-// occurs with a `signal`, `'error'` only with an `onError`, and omitting
-// `stopCondition` rules out `'stop_condition'`. Narrowing precisely would
-// require multiplying overloads across each present/absent axis for little gain,
-// and widening a result type never breaks an exhaustive consumer.
+// Each wider union is a safe superset: `'aborted'` only actually occurs with a
+// `signal`, `'error'` only with an `onError`, `'max_model_attempts'` and
+// `'max_duration'` only with their budgets, and omitting `stopCondition` rules
+// out `'stop_condition'`. Narrowing precisely would require multiplying
+// overloads across each present/absent axis for little gain.
 export function agentLoop<TResponse, TContext>(
-  options: AgentLoopOptions<TResponse, TContext> & { signal?: undefined; onError?: undefined },
+  options: AgentLoopOptions<TResponse, TContext> & {
+    signal?: undefined;
+    onError?: undefined;
+    maxModelAttempts?: undefined;
+    maxDurationMs?: undefined;
+  },
 ): Promise<AgentLoopResult<TResponse, TContext, 'stop_condition' | 'max_loops'>>;
+export function agentLoop<TResponse, TContext>(
+  options: AgentLoopOptions<TResponse, TContext> & {
+    maxModelAttempts?: undefined;
+    maxDurationMs?: undefined;
+  },
+): Promise<
+  AgentLoopResult<TResponse, TContext, 'stop_condition' | 'max_loops' | 'aborted' | 'error'>
+>;
 export function agentLoop<TResponse, TContext>(
   options: AgentLoopOptions<TResponse, TContext>,
 ): Promise<AgentLoopResult<TResponse, TContext, AgentLoopReason>>;
@@ -362,8 +431,10 @@ export async function agentLoop<TResponse, TContext>(
  * signal (or an abort between iterations) yields nothing, an `onError` that
  * returns `'stop'` produced no response that iteration, and `maxLoops <= 0` returns
  * `'max_loops'` without running at all — so don't rely on a final yielded step
- * in those cases. `reason` includes `'aborted'`/`'error'` when a `signal`/`onError` is
- * used; unlike {@link agentLoop} there is no narrowing overload, so consumers
+ * in those cases. A `'max_model_attempts'` or `'max_duration'` stop also yields
+ * no step for the call it did not start. `reason` includes `'aborted'`/`'error'`
+ * when a `signal`/`onError` is used, and the budget reasons when a budget is
+ * set; unlike {@link agentLoop} there is no narrowing overload, so consumers
  * switch on the full union.
  *
  * @param options Configuration options for the loop (identical to `agentLoop`).
@@ -379,6 +450,9 @@ export async function* agentLoopStream<TResponse, TContext>(
     llmCaller,
     stopCondition,
     maxLoops = 10,
+    // `Infinity` means "no limit": the `>=` budget checks below never pass.
+    maxModelAttempts = Infinity,
+    maxDurationMs = Infinity,
     updateContext,
     onStep,
     onError,
@@ -391,6 +465,8 @@ export async function* agentLoopStream<TResponse, TContext>(
   let currentContext = initialContext;
   let lastResponse: TResponse | undefined;
   let iterations = 0;
+  // Total `llmCaller` calls started in this run, across iterations and retries.
+  let modelAttempts = 0;
   // Only allocate the transcript when opted in, so long loops don't retain
   // every response by default.
   const history: TResponse[] | undefined = collectHistory ? [] : undefined;
@@ -414,12 +490,31 @@ export async function* agentLoopStream<TResponse, TContext>(
   const abortedResult = (): AgentLoopResult<TResponse, TContext, AgentLoopReason> =>
     settle('aborted');
 
+  // Checked before every `llmCaller` call is started — the first call of an
+  // iteration and every `onError` retry — so neither an abort nor an exhausted
+  // budget can be followed by another model call. Abort comes first: an
+  // explicit cancellation outranks a budget that ran out at the same time.
+  const reasonNotToCall = (): AgentLoopReason | undefined => {
+    if (signal?.aborted) {
+      return 'aborted';
+    }
+    if (Date.now() - startTime >= maxDurationMs) {
+      return 'max_duration';
+    }
+    if (modelAttempts >= maxModelAttempts) {
+      return 'max_model_attempts';
+    }
+    return undefined;
+  };
+
   while (iterations < maxLoops) {
     // Don't start an iteration (and so never call llmCaller) once the signal
-    // is aborted. This also covers an already-aborted signal before the first
-    // iteration, which then reports `iterations: 0`.
-    if (signal?.aborted) {
-      return abortedResult();
+    // is aborted or a budget is exhausted. This also covers an already-aborted
+    // signal (or an empty budget) before the first iteration, which then
+    // reports `iterations: 0`.
+    const stopBeforeIteration = reasonNotToCall();
+    if (stopBeforeIteration) {
+      return settle(stopBeforeIteration);
     }
 
     iterations++;
@@ -430,14 +525,8 @@ export async function* agentLoopStream<TResponse, TContext>(
     // increments per retry so callers can bound retries via `info.attempt`.
     let attempt = 0;
     for (;;) {
-      // Never (re)call llmCaller once the signal is aborted. On the first
-      // attempt the outer while-loop already guarantees this; on a retry it
-      // stops the loop from spinning after a mid-handler cancel.
-      if (signal?.aborted) {
-        return abortedResult();
-      }
-
       attempt++;
+      modelAttempts++;
       try {
         response = await llmCaller(currentContext);
         break;
@@ -492,6 +581,14 @@ export async function* agentLoopStream<TResponse, TContext>(
         }
 
         if (action === 'retry') {
+          // Never re-call llmCaller once the signal is aborted (this stops a
+          // retry from spinning after an abort that raced with a genuine
+          // error) or a budget is exhausted. `onError` decides whether to
+          // retry; the budgets only cap how many calls and how long.
+          const stopBeforeRetry = reasonNotToCall();
+          if (stopBeforeRetry) {
+            return settle(stopBeforeRetry);
+          }
           continue;
         }
         if (action === 'stop') {
