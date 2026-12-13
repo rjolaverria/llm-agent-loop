@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `onSettled` option: an opt-in callback invoked exactly once with the final `AgentLoopResult` when the run settles, just before `agentLoop` resolves or `agentLoopStream` returns. A plain `for await` consumer of `agentLoopStream` can now observe the outcome, including runs that end without yielding a step. It is not called when the run rejects or the consumer stops iterating early. Yielded steps are unchanged.
+
 - `maxModelAttempts` option: an opt-in cap on the total number of `llmCaller` calls in a run, counting `onError` retries. Once spent, the loop starts no more calls and resolves `reason: 'max_model_attempts'`.
 - `maxDurationMs` option: an opt-in time budget for a run. Once it has elapsed, the loop starts no more calls and resolves `reason: 'max_duration'`. It never interrupts in-flight work; pair it with `signal: AbortSignal.timeout(ms)` to also cut off the in-flight call.
 - `AgentLoopReason` gains `'max_model_attempts'` and `'max_duration'`. `agentLoop` calls that pass neither budget keep their previous `reason` type. Options pre-typed as `AgentLoopOptions`, and `agentLoopStream`, now return the full union, so exhaustive `switch` statements on those results need the two new cases.
